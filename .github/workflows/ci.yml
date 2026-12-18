@@ -3,27 +3,25 @@ name: CI
 on: [push]
 
 jobs:
-  build-test:
+  lint:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Oldest and newest supported PHP versions, and two in between
+        php-version: ['7.1', '7.4', '8.1', '8.5']
     steps:
     - uses: actions/checkout@v4
-    - name: Remove vendor
-      run: rm -rf vendor
     - name: Setup PHP
       uses: shivammathur/setup-php@v2
       with:
-        php-version: '8.1'
-        coverage: xdebug
+        php-version: ${{ matrix.php-version }}
+        coverage: none
 
-    - name: Cache Packages
-      uses: actions/cache@v4
-      with:
-        path: vendor
-        key: v2-dependencies-${{ hashFiles('composer.lock') }}
-        restore-keys: |
-          v2-dependencies-${{ hashFiles('composer.lock') }}
-
-    - uses: php-actions/composer@v1 # or alternative dependency management
-
-    - name: Run php-cs-fixer
-      run: ./vendor/bin/php-cs-fixer fix ./ --diff --dry-run
+    - name: Lint every PHP file
+      run: |
+        status=0
+        for file in $(find . -name '*.php' -not -path './.git/*' -not -path './.history/*'); do
+          php -l "$file" > /dev/null || status=1
+        done
+        exit $status

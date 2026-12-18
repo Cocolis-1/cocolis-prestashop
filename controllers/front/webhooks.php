@@ -60,22 +60,34 @@ class CocolisWebhooksModuleFrontController extends ModuleFrontController
             exit;
         }
 
-        $history = new OrderHistory();
-        $history->id_order = $orderid;
+        $shipped = (int) Configuration::get('PS_OS_SHIPPING');
+        $paid = (int) Configuration::get('PS_OS_PAYMENT');
 
         switch ($event) {
             case 'offer_accepted':
-                $history->changeIdOrderState((int) 4, $orderid); // Expédié
-                $history->addWithemail(true);
-                echo json_encode(['success' => true]);
+                // A carrier takes the delivery
+                $this->setOrderState($order, $shipped, true);
                 break;
 
             case 'offer_completed':
-                $history->changeIdOrderState((int) 5, $orderid); // Livré
-                $history->addWithemail(true);
-                echo json_encode(['success' => true]);
+                $this->setOrderState($order, (int) Configuration::get('PS_OS_DELIVERED'), true);
+                break;
+
+            case 'offer_cancelled':
+                // The ride is published again and waits for another carrier: the order is no longer shipped
+                if ((int) $order->current_state === $shipped) {
+                    $this->setOrderState($order, $paid, false);
+                }
+                break;
+
+            case 'ride_expired':
+                // No carrier took the ride: the merchant has to ship the order another way
+                if (in_array((int) $order->current_state, array($paid, $shipped), true)) {
+                    $this->setOrderState($order, (int) Configuration::get('PS_OS_ERROR'), false);
+                }
                 break;
         }
+        echo json_encode(['success' => true]);
 
         PrestaShopLogger::addLog('Webhook ' . $event . ' intercepté par le module Cocolis pour la commande ' . $orderid);
         Db::getInstance()->insert('cocolis_order_history', [
@@ -85,5 +97,28 @@ class CocolisWebhooksModuleFrontController extends ModuleFrontController
             'webhook_params' => pSQL(json_encode($payload)),
         ]);
         exit;
+    }
+
+    /**
+     * Change the state of an order, unless it already has it: Cocolis may send a webhook again.
+     *
+     * @param Order $order
+     * @param int   $id_order_state
+     * @param bool  $notify_customer Send the e-mail of the new state to the customer
+     */
+    protected function setOrderState($order, $id_order_state, $notify_customer)
+    {
+        if ($id_order_state <= 0 || (int) $order->current_state === $id_order_state) {
+            return;
+        }
+
+        $history = new OrderHistory();
+        $history->id_order = (int) $order->id;
+        $history->changeIdOrderState($id_order_state, $order);
+        if ($notify_customer) {
+            $history->addWithemail(true);
+        } else {
+            $history->add();
+        }
     }
 }

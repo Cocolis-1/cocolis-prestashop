@@ -2,6 +2,55 @@
 
 All notable changes to this module are documented in this file.
 
+## [1.5.0] - 2026-12-18
+
+### Changed
+
+- The module uses the Cocolis API v2. Requests are sent with cURL and models generated from the
+  API v2 OpenAPI schema: the `cocolis/php` SDK, Guzzle and the `vendor` directory are no longer
+  bundled. Every PHP file lints from PHP 7.1 to PHP 8.5.
+- The API key is the only credential of the configuration form. Shops still configured with an
+  application ID and a password get an API key created once through the API v1, then the
+  application ID and the password are erased. When no key can be created (wrong password, API
+  unavailable), a warning in the back office asks for an API key and the module waits before
+  trying again.
+- The quotation shown in the cart is linked to the ride: its id and its price are stored with the
+  cart and sent back unchanged when the ride is created (the price used to be the shipping amount
+  of the order, tax included). Orders without a stored quotation get a new quotation id and keep
+  their shipping amount, tax excluded, as the price.
+- The ride of each order is recorded (`cocolis_order` table): confirming the payment again never
+  creates a second ride, and the order pages show the tracking links before the first webhook.
+- The webhooks are registered when the settings are saved, as well as with the "Automatically
+  configure webhooks" button. Existing webhooks are reused, and re-activated when Cocolis
+  deactivated them.
+- Shipping costs and ride creation keep working when the Cocolis account is not allowed to
+  manage webhooks: the API key is saved and a warning is displayed in the back office.
+- A stale webhook signing secret is fetched again once when a signature does not match.
+- When the carrier cancels (`offer_cancelled`), a shipped order goes back to "Payment accepted",
+  since the ride is published again. When the ride expires (`ride_expired`), the order becomes
+  "Payment error", so that the merchant ships it another way. Neither sends an email to the customer.
+- The order states are those configured in PrestaShop (`PS_OS_SHIPPING`, `PS_OS_DELIVERED`, …)
+  instead of the ids 4 and 5, and a webhook received twice no longer adds the state twice.
+- The tables of the module are upgraded on the first visit when the files of the module are
+  newer than its database (files copied without running the upgrade from the back office).
+
+### Fixed
+
+- Creating a ride no longer empties the quotations of every other cart (`TRUNCATE` of the
+  `cocolis_cart` table): only the quotations of the paid cart are deleted.
+- A failed quotation request (API unavailable) is only remembered for one minute, instead of
+  hiding the Cocolis carrier for that cart until its content changes.
+- Exceptions are logged with their class and message only, never with a stack trace that could
+  hold the API key.
+- The Cocolis tab of the order page is translated in French on PrestaShop 1.7.7 and later.
+
+### Upgrade
+
+`upgrade/upgrade-1.5.0.php` adds the `id_cart`, `can_match_id`, `can_match_price` and `date_upd`
+columns to the `cocolis_cart` table, creates the `cocolis_order` table, registers the
+`displayAdminAfterHeader` hook, creates the API key of the shops configured with an application
+ID and a password, and deletes the `vendor` directory left by the former versions.
+
 ## [1.4.0] - 2026-10-15
 
 ### Added
