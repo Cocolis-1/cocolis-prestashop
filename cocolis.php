@@ -25,13 +25,29 @@
  *  International Registered Trademark & Property of PrestaShop SA
  */
 
-require_once dirname(__FILE__) . '/vendor/autoload.php';
-
 if (!defined('_PS_VERSION_')) {
     exit;
 }
 
-use Cocolis\Api\Client;
+/**
+ * Autoload the models of the generated Cocolis API v2 client (lib/cocolis-api-v2).
+ */
+spl_autoload_register(function ($class) {
+    $prefix = 'Cocolis\\ApiV2\\';
+    if (strncmp($class, $prefix, strlen($prefix)) !== 0) {
+        return;
+    }
+
+    $file = dirname(__FILE__) . '/lib/cocolis-api-v2/' . str_replace('\\', '/', substr($class, strlen($prefix))) . '.php';
+    if (is_file($file)) {
+        require_once $file;
+    }
+});
+
+require_once dirname(__FILE__) . '/classes/CocolisApiException.php';
+require_once dirname(__FILE__) . '/classes/CocolisHttpClient.php';
+require_once dirname(__FILE__) . '/classes/CocolisApiClient.php';
+require_once dirname(__FILE__) . '/classes/CocolisApiKeyMigration.php';
 
 class Cocolis extends CarrierModule
 {
@@ -49,6 +65,7 @@ class Cocolis extends CarrierModule
         'displayAdminOrderContentShip',
         'displayAdminOrderTabLink',
         'displayAdminOrderTabContent',
+        'displayAdminAfterHeader',
     ];
 
     /**
@@ -66,8 +83,51 @@ class Cocolis extends CarrierModule
         'termsAndConditions',
     ];
 
+    /**
+     * Events the webhooks are registered for at Cocolis
+     */
+    public static $webhook_events = [
+        'ride_published',
+        'ride_expired',
+        'offer_accepted',
+        'offer_cancelled',
+        'offer_completed',
+    ];
+
+    // Maximum age, in seconds, accepted for a signed webhook, to protect against replay attacks
+    const WEBHOOK_SIGNATURE_TOLERANCE = 300;
+
+    // How long, in seconds, a cart Cocolis cannot deliver is remembered before asking again
+    const NO_MATCH_TTL = 900;
+
+    // Same, for a quotation request that failed
+    const QUOTATION_ERROR_TTL = 60;
+
+    // How long, in seconds, the quotations of the carts that were never paid are kept
+    const QUOTATION_RETENTION = 2592000;
+
     protected $config_form = false;
+    /** @var bool Whether ensureSchema() already ran in this request */
+    protected $schema_checked = false;
+
     public $id_carrier;
+
+    /**
+     * Failure of the API key creation from the former credentials, kept for the current request
+     *
+     * @var CocolisApiException|null
+     */
+    protected $api_key_creation_error;
+
+    /**
+     * Whether this request created the API key from the former credentials
+     */
+    protected $api_key_created = false;
+
+    /**
+     * Shipping costs computed during the current request
+     */
+    protected $shipping_costs = array();
 
     public static function getName()
     {
@@ -110,11 +170,14 @@ class Cocolis extends CarrierModule
         return in_array('phone', $requiredFields) || in_array('phone_mobile', $requiredFields);
     }
 
+    /** Version of the tables of the module, upgraded by ensureSchema() when it differs */
+    const SCHEMA_VERSION = '1.5.0';
+
     public function __construct()
     {
         $this->name = 'cocolis';
         $this->tab = 'shipping_logistics';
-        $this->version = '1.4.0';
+        $this->version = '1.5.0';
         $this->author = 'Cocolis';
         $this->need_instance = 1;
         /**
@@ -161,8 +224,10 @@ class Cocolis extends CarrierModule
         }
 
         Configuration::updateValue('COCOLIS_LIVE_MODE', false);
-        include(dirname(__FILE__) . '/sql/install.php');
-
+        if ((include dirname(__FILE__) . '/sql/install.php') === false) {
+            return false;
+        }
+        Configuration::updateGlobalValue('COCOLIS_SCHEMA_VERSION', self::SCHEMA_VERSION);
 
         return parent::install() && $this->registerHook(self::$hooks);
     }
@@ -183,6 +248,10 @@ class Cocolis extends CarrierModule
         Configuration::deleteByName('COCOLIS_CARRIER_ID');
         Configuration::deleteByName('COCOLIS_CARRIER_ASSURANCE_ID');
         Configuration::deleteByName('COCOLIS_WEBHOOK_SECRET');
+        Configuration::deleteByName('COCOLIS_WEBHOOK_SECRET_REFRESHED_AT');
+        Configuration::deleteByName('COCOLIS_WEBHOOKS_FORBIDDEN');
+        Configuration::deleteByName('COCOLIS_API_KEY_MIGRATION');
+        Configuration::deleteByName('COCOLIS_SCHEMA_VERSION');
 
         $this->deleteCarriers();
 
@@ -234,30 +303,220 @@ class Cocolis extends CarrierModule
 
 
     /**
-     * Secret used by Cocolis to sign the webhooks it sends, fetched from the API on first use.
+     * Log an error without its stack trace, which may contain call arguments such as
+     * the API key or the former application ID and password.
+     *
+     * @param string    $context  What the module was doing
+     * @param Throwable $error
+     * @param int       $severity PrestaShopLogger severity (2: warning, 3: error)
      */
-    public function getWebhookSigningSecret()
+    public function logError($context, $error, $severity = 3)
+    {
+        try {
+            $message = '[Module Cocolis] ' . $context . ': ' . get_class($error) . ': ' . strip_tags((string) $error->getMessage());
+            PrestaShopLogger::addLog(Tools::substr($message, 0, 1000), (int) $severity);
+        } catch (\Throwable $e) {
+            // Logging must never break the checkout nor the payment
+        }
+    }
+
+    /**
+     * Upgrade the tables of the module when its files are newer than them. PrestaShop only runs
+     * the upgrade scripts from the back office: until then, carts and orders still need the
+     * tables of this version. The SQL script can be run any number of times.
+     */
+    public function ensureSchema()
+    {
+        if ($this->schema_checked) {
+            return;
+        }
+        $this->schema_checked = true;
+
+        if (Configuration::getGlobalValue('COCOLIS_SCHEMA_VERSION') === self::SCHEMA_VERSION) {
+            return;
+        }
+
+        try {
+            if ((include dirname(__FILE__) . '/sql/install.php') !== false) {
+                Configuration::updateGlobalValue('COCOLIS_SCHEMA_VERSION', self::SCHEMA_VERSION);
+            }
+        } catch (\Throwable $e) {
+            // A concurrent request may be adding the same columns: the next request checks again
+            $this->logError('Unable to upgrade the tables of the module', $e, 2);
+        }
+    }
+
+    /**
+     * HTTP client used for every request sent to Cocolis.
+     *
+     * @return CocolisHttpClient
+     */
+    protected function getHttpClient()
+    {
+        return new CocolisHttpClient('cocolis-prestashop/' . $this->version);
+    }
+
+    /**
+     * Client for the Cocolis API v2, which only accepts an API key.
+     *
+     * @param bool $force_key_creation Try to create the key from the former credentials even when a recent attempt failed
+     *
+     * @return CocolisApiClient
+     *
+     * @throws CocolisApiException When no API key is available
+     */
+    public function authenticatedClient($force_key_creation = false)
+    {
+        return new CocolisApiClient($this->getApiKey($force_key_creation), (bool) Configuration::get('COCOLIS_LIVE_MODE'), $this->getHttpClient());
+    }
+
+    /**
+     * API key of the shop. Shops that were configured with an application ID and a
+     * password get their key created here, once.
+     *
+     * @param bool $force_creation Try to create the key even when a recent attempt failed
+     *
+     * @return string
+     *
+     * @throws CocolisApiException When no API key is available
+     */
+    public function getApiKey($force_creation = false)
+    {
+        $api_key = trim((string) Configuration::get('COCOLIS_API_KEY'));
+        if ('' !== $api_key) {
+            return $api_key;
+        }
+
+        if (!CocolisApiKeyMigration::hasLegacyCredentials()) {
+            throw new CocolisApiException('No Cocolis API key is configured.', 401, 'missing_api_key');
+        }
+
+        // The shipping cost is asked several times per page: only one attempt per request
+        if (!$force_creation && $this->api_key_creation_error) {
+            throw $this->api_key_creation_error;
+        }
+
+        try {
+            // The key is created on, and only works with, the environment currently selected
+            $api_key = CocolisApiKeyMigration::createApiKey($this->getHttpClient(), (bool) Configuration::get('COCOLIS_LIVE_MODE'), $force_creation);
+        } catch (CocolisApiException $e) {
+            $this->api_key_creation_error = $e;
+            $this->logError('Unable to create an API key from the former application ID and password', $e);
+            throw $e;
+        }
+
+        $this->api_key_creation_error = null;
+        $this->api_key_created = true;
+        if (CocolisApiKeyMigration::lastCallCreatedKey()) {
+            PrestaShopLogger::addLog('[Module Cocolis] An API key was created from the former application ID and password, which were erased.', 1);
+        }
+
+        return $api_key;
+    }
+
+    /**
+     * The API key is the only credential of the API v2.
+     */
+    public function usesApiKey()
+    {
+        return trim((string) Configuration::get('COCOLIS_API_KEY')) !== '';
+    }
+
+    /**
+     * An API key, or the former application ID and password an API key is created from.
+     */
+    public function hasCredentials()
+    {
+        return $this->usesApiKey() || CocolisApiKeyMigration::hasLegacyCredentials();
+    }
+
+    /**
+     * Secret used by Cocolis to sign the webhooks it sends, fetched from the API on first use.
+     *
+     * @param bool $force_refresh Fetch it again: the stored one may have been rotated at Cocolis
+     *
+     * @return string Empty string when the secret cannot be retrieved
+     */
+    public function getWebhookSigningSecret($force_refresh = false)
     {
         $secret = (string) Configuration::get('COCOLIS_WEBHOOK_SECRET');
-        if ($secret === '') {
-            try {
-                $secret = $this->refreshWebhookSigningSecret();
-            } catch (Exception $e) {
-                PrestaShopLogger::addLog('[Module Cocolis] Unable to fetch the webhook signing secret: ' . $e->getMessage(), 3);
-            }
+        if ($secret !== '' && !$force_refresh) {
+            return $secret;
+        }
+
+        // Do not hammer the Cocolis API when receiving a burst of unsigned or forged requests
+        if ((int) Configuration::get('COCOLIS_WEBHOOK_SECRET_REFRESHED_AT') > time() - self::WEBHOOK_SIGNATURE_TOLERANCE) {
+            return $secret;
+        }
+
+        // The account was refused the secret: only ask again once a day, or when the settings are saved
+        if ((int) Configuration::get('COCOLIS_WEBHOOKS_FORBIDDEN') > time() - 86400) {
+            return $secret;
+        }
+
+        Configuration::updateValue('COCOLIS_WEBHOOK_SECRET_REFRESHED_AT', time());
+
+        try {
+            $refreshed = $this->refreshWebhookSigningSecret();
+
+            return $refreshed !== '' ? $refreshed : $secret;
+        } catch (\Throwable $e) {
+            $this->logError('Unable to fetch the webhook signing secret', $e);
         }
 
         return $secret;
     }
 
-    public function refreshWebhookSigningSecret()
+    /**
+     * Fetch the webhook signing secret from the Cocolis API and store it.
+     *
+     * @param CocolisApiClient|null $client Defaults to a client built from the configuration
+     *
+     * @return string
+     *
+     * @throws CocolisApiException
+     */
+    public function refreshWebhookSigningSecret($client = null)
     {
-        $response = $this->authenticatedClient()->callAuthentificated('applications/webhook_signing_secret', 'GET');
-        $json = json_decode($response->text(), true);
-        $secret = isset($json['data']['webhook_signing_secret']) ? (string) $json['data']['webhook_signing_secret'] : '';
-        Configuration::updateValue('COCOLIS_WEBHOOK_SECRET', $secret);
+        if (!$client) {
+            $client = $this->authenticatedClient();
+        }
+
+        try {
+            $secret = (string) $client->getWebhookSigningSecret();
+        } catch (CocolisApiException $e) {
+            if ($e->isForbidden()) {
+                $this->setWebhooksForbidden(true);
+            }
+            throw $e;
+        }
+
+        if ($secret !== '') {
+            Configuration::updateValue('COCOLIS_WEBHOOK_SECRET', $secret);
+        }
+        $this->setWebhooksForbidden(false);
 
         return $secret;
+    }
+
+    /**
+     * Remember whether the Cocolis account may manage webhooks (HTTP 403 on the
+     * webhook resources, with an otherwise valid API key).
+     *
+     * @param bool $forbidden
+     */
+    public function setWebhooksForbidden($forbidden)
+    {
+        if ($forbidden) {
+            Configuration::updateValue('COCOLIS_WEBHOOKS_FORBIDDEN', time());
+        } elseif (Configuration::get('COCOLIS_WEBHOOKS_FORBIDDEN')) {
+            Configuration::deleteByName('COCOLIS_WEBHOOKS_FORBIDDEN');
+        }
+    }
+
+    public function areWebhooksForbidden()
+    {
+        return (bool) Configuration::get('COCOLIS_WEBHOOKS_FORBIDDEN');
     }
 
     /**
@@ -273,62 +532,93 @@ class Cocolis extends CarrierModule
             }
         }
 
-        if (empty($parts['t']) || empty($parts['v1']) || abs(time() - (int) $parts['t']) > 300) {
+        if (empty($parts['t']) || empty($parts['v1']) || !ctype_digit((string) $parts['t'])
+            || abs(time() - (int) $parts['t']) > self::WEBHOOK_SIGNATURE_TOLERANCE) {
             return false;
         }
+
+        $signed_payload = $parts['t'] . '.' . $body;
 
         $secret = $this->getWebhookSigningSecret();
-        if ($secret === '') {
-            return false;
+        if ($secret !== '' && hash_equals(hash_hmac('sha256', $signed_payload, $secret), (string) $parts['v1'])) {
+            return true;
         }
 
-        return hash_equals(hash_hmac('sha256', $parts['t'] . '.' . $body, $secret), $parts['v1']);
+        // The secret may have been rotated at Cocolis: fetch it again once, and retry
+        $refreshed = $this->getWebhookSigningSecret(true);
+
+        return $refreshed !== '' && $refreshed !== $secret
+            && hash_equals(hash_hmac('sha256', $signed_payload, $refreshed), (string) $parts['v1']);
     }
 
     /**
-     * Register the webhooks at Cocolis, or update them when their URL changed.
+     * Register the webhooks at Cocolis, or update them when their URL changed or when
+     * Cocolis deactivated them. An account has one webhook per event: the existing
+     * ones, including those registered through the API v1, are reused.
      *
-     * @return string pending|already|updated|success
+     * @param CocolisApiClient|null $client Defaults to a client built from the configuration
+     *
+     * @return string already|updated|success|forbidden
+     *
+     * @throws CocolisApiException
      */
-    public function registerWebhooks()
+    public function registerWebhooks($client = null)
     {
-        $this->refreshWebhookSigningSecret();
+        if (!$client) {
+            $client = $this->authenticatedClient();
+        }
 
-        $client = $this->authenticatedClient();
-        $webhooks = $client->getWebhookClient()->getAll();
-        $status = 'pending';
+        try {
+            $webhooks = $client->getWebhooks();
+        } catch (CocolisApiException $e) {
+            if (!$e->isForbidden()) {
+                throw $e;
+            }
+            // The key is valid, but its account may not manage webhooks: quotations and
+            // rides still work, only the order tracking updates are lost.
+            $this->setWebhooksForbidden(true);
 
-        if (!empty($webhooks)) {
-            foreach ($webhooks as $webhook) {
-                $url = self::getWebhookUrl($webhook->event);
-                if ($webhook->url === $url) {
-                    if ($status === 'pending') {
-                        $status = 'already';
+            return 'forbidden';
+        }
+
+        $existing_webhooks = [];
+        foreach ($webhooks as $webhook) {
+            $event = (string) $webhook->getEvent();
+            if (!isset($existing_webhooks[$event])) {
+                $existing_webhooks[$event] = $webhook;
+            }
+        }
+
+        $status = 'already';
+        foreach (self::$webhook_events as $event) {
+            // Previously /cocolis/webhooks&event=blabla but not working with all versions
+            $url = self::getWebhookUrl($event);
+
+            if (isset($existing_webhooks[$event])) {
+                $existing_webhook = $existing_webhooks[$event];
+                // Domain changed, or webhook deactivated by Cocolis because its URL kept failing
+                if ($existing_webhook->getUrl() !== $url || !$existing_webhook->getActive()) {
+                    $client->updateWebhook($existing_webhook->getId(), $event, $url, true);
+                    if ($status === 'already') {
+                        $status = 'updated';
                     }
-                } else {
-                    // Domain changed
-                    $client->getWebhookClient()->update(
-                        [
-                            'event' => $webhook->event,
-                            'url' => $url,
-                            'active' => true
-                        ],
-                        $webhook->id
-                    );
-                    $status = 'updated';
                 }
+            } else {
+                $client->createWebhook($event, $url, true);
+                $status = 'success';
             }
-        } else {
-            $events = ['ride_published', 'ride_expired', 'offer_accepted', 'offer_cancelled', 'offer_completed'];
-            foreach ($events as $event) {
-                // Previously /cocolis/webhooks&event=blabla but not working with all versions
-                $client->getWebhookClient()->create([
-                    'event' => $event,
-                    'url' => self::getWebhookUrl($event),
-                    'active' => true
-                ]);
+        }
+
+        $this->setWebhooksForbidden(false);
+
+        try {
+            $this->refreshWebhookSigningSecret($client);
+        } catch (CocolisApiException $e) {
+            if ($e->isForbidden()) {
+                return 'forbidden';
             }
-            $status = 'success';
+            // The webhooks are registered: the secret is fetched again when the first one is received
+            $this->logError('Unable to fetch the webhook signing secret', $e);
         }
 
         return $status;
@@ -344,32 +634,20 @@ class Cocolis extends CarrierModule
          */
 
         if (((bool)Tools::isSubmit('webhooks')) == true) {
-            // The webhook button belongs to the settings form: save the credentials typed in first
+            // The webhook button belongs to the settings form: save the API key typed in first
             $this->postProcess();
-
-            if (!$this->hasCredentials()) {
-                $this->redirectWithNotifications('missing_credentials');
-            } else {
-                try {
-                    $status = $this->registerWebhooks();
-
-                    if ($status == 'already') {
-                        $this->redirectWithNotifications('already');
-                    } elseif ($status == 'updated') {
-                        $this->redirectWithNotifications('updated');
-                    } elseif ($status == 'success') {
-                        $this->redirectWithNotifications('success');
-                    }
-                } catch (\Cocolis\Api\Errors\UnauthorizedException $e) {
-                    $this->redirectWithNotifications('invalid_credentials');
-                } catch (Exception $e) {
-                    PrestaShopLogger::addLog('[Module Cocolis] Unable to configure the webhooks: ' . $e->getMessage(), 3);
-                    $this->redirectWithNotifications('api_error');
-                }
-            }
+            $this->configureWebhooks();
         } elseif (((bool)Tools::isSubmit('submitCocolisModule')) == true) {
             $this->postProcess();
             $this->checkCredentials();
+        } elseif (!$this->usesApiKey() && CocolisApiKeyMigration::hasLegacyCredentials()) {
+            // Shop still configured with the former credentials: create its API key (the
+            // failures are reported by getAdminWarnings(), and retried after a delay)
+            try {
+                $this->getApiKey();
+            } catch (\Throwable $e) {
+                // Already logged
+            }
         }
 
         $this->context->smarty->assign('module_dir', $this->_path);
@@ -380,8 +658,10 @@ class Cocolis extends CarrierModule
                 'cocolis_debug_mode' => Configuration::get('COCOLIS_DEBUG_MODE'),
                 'cocolis_carrier_id' => Configuration::get('COCOLIS_CARRIER_ID'),
                 'cocolis_module_version' => $this->version,
-                'cocolis_uses_former_credentials' => !$this->usesApiKey() && $this->hasCredentials(),
-                'cocolis_api_keys_url' => $this->getApiKeysUrl()
+                'cocolis_warnings' => $this->getAdminWarnings(),
+                'cocolis_api_key_created' => $this->api_key_created
+                    ? $this->l('Cocolis now requires an API key: one was created from your former application ID and password, which were erased from the shop.')
+                    : '',
             )
         );
 
@@ -391,7 +671,114 @@ class Cocolis extends CarrierModule
     }
 
     /**
-     * Check the saved credentials against the Cocolis API, and fetch the webhook signing secret.
+     * What the module could not sort out by itself, and the merchant has to know about.
+     *
+     * @return array[] Each warning as array('message' => string, 'link_url' => string, 'link_label' => string)
+     */
+    public function getAdminWarnings()
+    {
+        $warnings = array();
+
+        $error = CocolisApiKeyMigration::pendingError((bool) Configuration::get('COCOLIS_LIVE_MODE'));
+        if ($error === CocolisApiKeyMigration::ERROR_UNAVAILABLE) {
+            $warnings[] = array(
+                'message' => $this->l('Cocolis now requires an API key. The module has not been able to create one from your former application ID and password yet, and will try again automatically. Until then, the Cocolis carrier is not offered to your customers. You can also create an API key in your Cocolis account and save it in the configuration of the Cocolis module.'),
+                'link_url' => $this->getApiKeysUrl(),
+                'link_label' => $this->l('Create an API key'),
+            );
+        } elseif ($error !== '') {
+            $warnings[] = array(
+                'message' => $this->l('Cocolis now requires an API key, and the module could not create one from your former application ID and password. The Cocolis carrier is not offered to your customers until you create an API key in your Cocolis account and save it in the configuration of the Cocolis module.'),
+                'link_url' => $this->getApiKeysUrl(),
+                'link_label' => $this->l('Create an API key'),
+            );
+        }
+
+        if ($this->areWebhooksForbidden()) {
+            $warnings[] = array(
+                'message' => $this->l('Your Cocolis account is not allowed to manage webhooks, so the delivery tracking updates will not reach your orders. Shipping costs and ride creation keep working. Please contact Cocolis to fix this, then save the configuration of the Cocolis module again.'),
+                'link_url' => '',
+                'link_label' => '',
+            );
+        }
+
+        return $warnings;
+    }
+
+    /**
+     * Show the warnings on every back office page, as the merchant may never open the
+     * configuration of the module after an upgrade.
+     */
+    public function hookDisplayAdminAfterHeader($params)
+    {
+        try {
+            // The configuration page of the module already displays them
+            if (Tools::getValue('configure') === $this->name) {
+                return '';
+            }
+
+            $warnings = $this->getAdminWarnings();
+            if (empty($warnings)) {
+                return '';
+            }
+
+            $this->context->smarty->assign('cocolis_warnings', $warnings);
+
+            return $this->display(__FILE__, '/views/templates/hook/admin_warnings.tpl');
+        } catch (\Throwable $e) {
+            // Never break the back office
+            return '';
+        }
+    }
+
+    /**
+     * "Automatically configure webhooks" button.
+     */
+    protected function configureWebhooks()
+    {
+        if (!$this->hasCredentials()) {
+            $this->redirectWithNotifications('missing_credentials');
+
+            return;
+        }
+
+        try {
+            $status = $this->registerWebhooks($this->authenticatedClient(true));
+
+            if ($status == 'already') {
+                $this->redirectWithNotifications('already');
+            } elseif ($status == 'updated') {
+                $this->redirectWithNotifications('updated');
+            } elseif ($status == 'success') {
+                $this->redirectWithNotifications('success');
+            }
+            // forbidden: reported by getAdminWarnings()
+
+            if ($this->usesApiKey()) {
+                // The key is accepted by the API: the former credentials are not needed anymore
+                CocolisApiKeyMigration::eraseLegacyCredentials();
+            }
+        } catch (CocolisApiException $e) {
+            if (strpos($e->getApiCode(), 'api_key_migration_') === 0) {
+                // No key could be created from the former credentials: reported by getAdminWarnings()
+                return;
+            }
+            if ($e->isUnauthorized()) {
+                $this->redirectWithNotifications('invalid_credentials');
+
+                return;
+            }
+            $this->logError('Unable to configure the webhooks', $e);
+            $this->redirectWithNotifications('api_error');
+        } catch (\Throwable $e) {
+            $this->logError('Unable to configure the webhooks', $e);
+            $this->redirectWithNotifications('api_error');
+        }
+    }
+
+    /**
+     * Check the saved API key against the Cocolis API: register the webhooks, which also
+     * fetches their signing secret, then run a test quotation.
      */
     protected function checkCredentials()
     {
@@ -400,24 +787,46 @@ class Cocolis extends CarrierModule
         }
 
         try {
-            $this->refreshWebhookSigningSecret();
-        } catch (\Cocolis\Api\Errors\UnauthorizedException $e) {
-            $this->redirectWithNotifications('invalid_credentials');
-            return;
-        } catch (Exception $e) {
-            PrestaShopLogger::addLog('[Module Cocolis] Unable to check the credentials: ' . $e->getMessage(), 3);
+            $client = $this->authenticatedClient(true);
+        } catch (\Throwable $e) {
+            // No key could be created from the former credentials: reported by getAdminWarnings()
             return;
         }
 
-        $this->checkAccountCanMatch();
+        try {
+            $this->registerWebhooks($client);
+        } catch (CocolisApiException $e) {
+            if ($e->isUnauthorized()) {
+                $this->redirectWithNotifications('invalid_credentials');
+
+                return;
+            }
+            $this->logError('Unable to configure the webhooks', $e);
+            $this->redirectWithNotifications('api_error');
+
+            if ($e->isUnavailable()) {
+                return;
+            }
+        } catch (\Throwable $e) {
+            $this->logError('Unable to configure the webhooks', $e);
+
+            return;
+        }
+
+        // The key is accepted by the API: the former credentials are not needed anymore
+        CocolisApiKeyMigration::eraseLegacyCredentials();
+
+        $this->checkAccountCanMatch($client);
     }
 
     /**
      * Run a test quotation (can_match) so account-level issues, such as a missing
      * Cocolis subscription, surface on the configuration page instead of silently
      * hiding the Cocolis carrier at checkout.
+     *
+     * @param CocolisApiClient $client
      */
-    protected function checkAccountCanMatch()
+    protected function checkAccountCanMatch($client)
     {
         $zip = (string) $this->getZip();
         if ($zip === '') {
@@ -429,19 +838,20 @@ class Cocolis extends CarrierModule
         try {
             // 0.1 m3 and a 100 euros declared value: the goal is only to surface
             // account-level errors, not to get a realistic quotation.
-            $this->authenticatedClient()->getRideClient()->canMatch($zip, $zip, 0.1, 10000);
-        } catch (\Cocolis\Api\Errors\UnprocessableEntityException $e) {
-            $json = json_decode($e->getMessage(), true);
-            $code = isset($json['code']) ? (string) $json['code'] : '';
-
-            if ($code === 'missing_subscription') {
+            $client->canMatch($zip, $zip, 0.1, 10000);
+        } catch (CocolisApiException $e) {
+            if ($e->isUnauthorized()) {
+                $this->redirectWithNotifications('invalid_credentials');
+            } elseif ($e->isUnprocessable() && $e->getApiCode() === 'missing_subscription') {
                 $this->redirectWithNotifications('missing_subscription');
-            } else {
-                PrestaShopLogger::addLog('[Module Cocolis] The test quotation failed: ' . $e->getMessage(), 3);
+            } elseif ($e->isUnprocessable()) {
+                $this->logError('The test quotation failed', $e);
                 $this->redirectWithNotifications('can_match_error');
+            } else {
+                $this->logError('Unable to run the test quotation', $e);
             }
-        } catch (Exception $e) {
-            PrestaShopLogger::addLog('[Module Cocolis] Unable to run the test quotation: ' . $e->getMessage(), 3);
+        } catch (\Throwable $e) {
+            $this->logError('Unable to run the test quotation', $e);
         }
     }
 
@@ -450,7 +860,7 @@ class Cocolis extends CarrierModule
      */
     protected function getApiKeysUrl()
     {
-        return (Configuration::get('COCOLIS_LIVE_MODE') ? 'https://www.cocolis.fr' : 'https://sandbox.cocolis.fr') . '/api-keys';
+        return CocolisApiClient::getFrontendUrl((bool) Configuration::get('COCOLIS_LIVE_MODE')) . '/api-keys';
     }
 
     /**
@@ -580,19 +990,6 @@ class Cocolis extends CarrierModule
                         'name' => 'COCOLIS_API_KEY',
                         'label' => $this->l('API key'),
                         'desc' => $this->l('Create an API key in your Cocolis account, on the API keys page. Leave the field empty to keep the saved key.'),
-                    ),
-                    array(
-                        'col' => 4,
-                        'type' => 'text',
-                        'prefix' => '<i class="icon icon-terminal"></i>',
-                        'desc' => $this->l('Former connection method, used only when no API key is saved.'),
-                        'name' => 'COCOLIS_APPID',
-                        'label' => $this->l("Application ID"),
-                    ),
-                    array(
-                        'type' => 'password',
-                        'name' => 'COCOLIS_PASSWORD',
-                        'label' => $this->l('Password'),
                     )
                 ),
                 'submit' => array(
@@ -611,8 +1008,6 @@ class Cocolis extends CarrierModule
             'COCOLIS_LIVE_MODE' => Configuration::get('COCOLIS_LIVE_MODE', true),
             'COCOLIS_DEBUG_MODE' => Configuration::get('COCOLIS_DEBUG_MODE', false),
             'COCOLIS_API_KEY' => Configuration::get('COCOLIS_API_KEY', null),
-            'COCOLIS_APPID' => Configuration::get('COCOLIS_APPID', 'app_id'),
-            'COCOLIS_PASSWORD' => Configuration::get('COCOLIS_PASSWORD', null),
             'COCOLIS_ZIP' => Configuration::get('COCOLIS_ZIP', null),
             'COCOLIS_HEIGHT' => Configuration::get('COCOLIS_HEIGHT', null),
             'COCOLIS_WIDTH' => Configuration::get('COCOLIS_WIDTH', null),
@@ -633,16 +1028,21 @@ class Cocolis extends CarrierModule
         foreach (array_keys($form_values) as $key) {
             $value = Tools::getValue($key);
 
-            // The secret fields are always rendered empty: an empty value keeps the saved secret
-            if (in_array($key, array('COCOLIS_API_KEY', 'COCOLIS_PASSWORD')) && $value === '') {
-                continue;
+            if ($key === 'COCOLIS_API_KEY') {
+                $value = trim((string) $value);
+                // The API key field is always rendered empty: an empty value keeps the saved key
+                if ($value === '') {
+                    continue;
+                }
             }
 
             Configuration::updateValue($key, $value);
         }
 
-        // The credentials or the mode may have changed: fetch the signing secret again on next use
+        // The API key or the mode may have changed: what was known about the webhooks is checked again
         Configuration::deleteByName('COCOLIS_WEBHOOK_SECRET');
+        Configuration::deleteByName('COCOLIS_WEBHOOK_SECRET_REFRESHED_AT');
+        Configuration::deleteByName('COCOLIS_WEBHOOKS_FORBIDDEN');
     }
 
     public function getOrderShippingCost($params, $shipping_cost)
@@ -652,163 +1052,246 @@ class Cocolis extends CarrierModule
         }
 
         try {
-            $dimensions = 0;
-            $total = 0;
-            $id_address_delivery = Context::getContext()->cart->id_address_delivery;
-            $address = new Address($id_address_delivery);
+            $this->ensureSchema();
+            $cart = $params instanceof Cart ? $params : Context::getContext()->cart;
+            $address = new Address($cart->id_address_delivery);
+            $from_zip = (string) $this->getZip();
+            $to_zip = (string) $address->postcode;
 
-            $cart_hash = hash('md5', Context::getContext()->cart->id . $id_address_delivery . $this->getZip() . $address->postcode . $this->version);
-            $cache = false;
+            $products = $cart->getProducts();
+            $cart_hash = $this->getCartHash($cart->id, $cart->id_address_delivery, $from_zip, $to_zip);
+            $signature = $this->getProductsSignature($products);
 
-            if (Context::getContext()->customer->logged == true) {
-                if (
-                    is_null(Configuration::get('COCOLIS_HEIGHT'))
-                    || is_null(Configuration::get('COCOLIS_WIDTH')) || is_null(Configuration::get('COCOLIS_LENGTH'))
-                ) {
-                    return false;
-                }
-                $from_zip = $this->getZip();
-
-                $sql = new DbQuery();
-                $sql->from("cocolis_cart");
-                $sql->select('products');
-                $sql->where('hash_cart= "' . $cart_hash . '"');
-                $products = Db::getInstance()->getValue($sql);
-
-                if (!empty($products)) {
-                    $product_ids = unserialize($products);
-
-                    $product_ids_2 = array();
-                    foreach (Context::getContext()->cart->getProducts() as $product) {
-                        $product_ids_2[] = (int)$product['id_product'] . (int)$product['cart_quantity'];
-                    }
-                }
-
-                if (empty($products)) {
-                    $products = Context::getContext()->cart->getProducts();
-                    $product_ids = array();
-                    foreach ($products as $product) {
-                        $product_ids[] = (int)$product['id_product'] . (int)$product['cart_quantity'];
-                    }
-                    $product_ids = serialize($product_ids);
-                    Db::getInstance()->execute("INSERT INTO `" . _DB_PREFIX_ . "cocolis_cart`
-                (`hash_cart`, `products`, `cost`) VALUES ('" . $cart_hash . "', '" . $product_ids .  "', 0)");
-                } elseif (
-                    !empty(array_diff($product_ids_2, $product_ids)) ||
-                    !empty(array_diff($product_ids, $product_ids_2))
-                ) {
-                    $cache = false;
-                } else {
-                    $cache = true;
-                }
-
-                if (!is_null($address->postcode) && $cache == false) {
-                    $to_zip = $address->postcode;
-
-                    /**
-                     * Send the details through the API
-                     * Return the price sent by the API
-                     */
-
-                    $products = Context::getContext()->cart->getProducts();
-
-                    $client = $this->authenticatedClient();
-                    foreach ($products as $product) {
-                        $width = (int) $product['width'];
-                        $depth = (int) $product['depth'];
-                        $height = (int) $product['height'];
-
-                        if ($width == 0 || $depth == 0 || $height == 0) {
-                            $width = Configuration::get('COCOLIS_WIDTH');
-                            $depth = Configuration::get('COCOLIS_LENGTH');
-                            $height = Configuration::get('COCOLIS_HEIGHT');
-                            $dimensions += (($width * $depth * $height) / pow(10, 6)) * (int) $product['cart_quantity'];
-                        } else { // Use the default value of volume for delivery fees
-                            $dimensions += (($width * $depth * $height) / pow(10, 6)) * (int) $product['cart_quantity'];
-                        }
-
-                        $total += $product['price'] * (int) $product['cart_quantity'];
-                    }
-
-                    if ($dimensions < 0.01) {
-                        $dimensions += 0.01;
-                    }
-
-                    $dimensions = round($dimensions, 2);
-
-                    $total = Context::getContext()->cart->getOrderTotal(true, 4);
-
-                    $match = $client->getRideClient()->canMatch($from_zip, $to_zip, $dimensions, $total * 100);
-                    if ($match->result == false) {
-                        return false;
-                    }
-
-                    $shipping_cost = ($match->estimated_prices->regular) / 100;
-
-                    $products = Context::getContext()->cart->getProducts();
-                    $product_ids = array();
-                    foreach ($products as $product) {
-                        $product_ids[] = (int)$product['id_product'] . (int)$product['cart_quantity'];
-                    }
-                    $product_ids = serialize($product_ids);
-                    Db::getInstance()->execute("UPDATE `" . _DB_PREFIX_ . "cocolis_cart` SET products = '" . $product_ids . "', cost = '" . $shipping_cost . "' WHERE hash_cart = '" . $cart_hash . "'");
-                }
+            // PrestaShop asks for the shipping cost several times per page
+            $memo_key = $cart_hash . $signature;
+            if (!array_key_exists($memo_key, $this->shipping_costs)) {
+                $this->shipping_costs[$memo_key] = $this->getCartShippingCost($cart, $products, $cart_hash, $signature, $from_zip, $to_zip);
             }
-
-            $sql = new DbQuery();
-            $sql->from("cocolis_cart");
-            $sql->select('cost');
-            $sql->where('hash_cart= "' . $cart_hash . '"');
-            $shipping_cost = Db::getInstance()->getValue($sql);
+            $shipping_cost = $this->shipping_costs[$memo_key];
 
             if (Configuration::get('COCOLIS_DEBUG_MODE')) {
                 PrestaShopLogger::addLog('[Module Cocolis] Valeurs : SHIPPING COST : ' . $shipping_cost, 1);
             }
 
-            if ($shipping_cost == 0) {
-                $shipping_cost = false;
-            }
-
             return $shipping_cost;
-        } catch (Exception $e) {
-            if (Configuration::get('COCOLIS_DEBUG_MODE')) {
-                PrestaShopLogger::addLog('[Module Cocolis] Erreur : ' . $e->getMessage(), 3);
+        } catch (\Throwable $e) {
+            // A shop without API key is not an error, and a failed API key creation is already logged
+            $code = $e instanceof CocolisApiException ? $e->getApiCode() : '';
+            if ($code !== 'missing_api_key' && strpos($code, 'api_key_migration_') !== 0) {
+                $this->logError('Unable to compute the shipping cost', $e);
             }
 
             return false;
         }
     }
 
-    public function authenticatedClient()
+    /**
+     * Shipping cost of a cart, from the quotation stored for it or from a new one.
+     *
+     * @return float|false False when Cocolis cannot deliver the cart
+     */
+    protected function getCartShippingCost($cart, $products, $cart_hash, $signature, $from_zip, $to_zip)
     {
-        // The API key is sent with each request: no sign in needed
-        if ($this->usesApiKey()) {
-            return Client::create(array(
-                'api_key' => Configuration::get('COCOLIS_API_KEY'),
-                'live' => Configuration::get('COCOLIS_LIVE_MODE')
-            ));
+        $quotation = $this->getStoredQuotation($cart_hash);
+
+        if (!$this->isQuotationUpToDate($quotation, $signature)) {
+            // Quotations are only requested for identified customers
+            $customer = Context::getContext()->customer;
+            if (!$customer || $customer->logged != true || $to_zip === '' || empty($products)) {
+                return false;
+            }
+            if (
+                is_null(Configuration::get('COCOLIS_HEIGHT'))
+                || is_null(Configuration::get('COCOLIS_WIDTH')) || is_null(Configuration::get('COCOLIS_LENGTH'))
+            ) {
+                return false;
+            }
+
+            $quotation = $this->requestQuotation($cart, $products, $cart_hash, $signature, $from_zip, $to_zip);
         }
 
-        $client = Client::create(array(
-            'app_id' => Configuration::get('COCOLIS_APPID'),
-            'password' => Configuration::get('COCOLIS_PASSWORD'),
-            'live' => Configuration::get('COCOLIS_LIVE_MODE')
-        ));
-        $client->signIn();
-        return $client;
+        $shipping_cost = (float) $quotation['cost'];
+
+        return $shipping_cost > 0 ? $shipping_cost : false;
     }
 
     /**
-     * The API key replaces the former application ID and password, which are still supported.
+     * Key of the quotation of a cart: it changes with the delivery address and the pickup postal code.
      */
-    public function usesApiKey()
+    protected function getCartHash($id_cart, $id_address_delivery, $from_zip, $to_zip)
     {
-        return (string) Configuration::get('COCOLIS_API_KEY') !== '';
+        return hash('md5', (int) $id_cart . '|' . (int) $id_address_delivery . '|' . $from_zip . '|' . $to_zip);
     }
 
-    public function hasCredentials()
+    /**
+     * Fingerprint of the content of a cart: a quotation is only valid for the products it was requested for.
+     */
+    protected function getProductsSignature($products)
     {
-        return $this->usesApiKey() || (Configuration::get('COCOLIS_APPID') && Configuration::get('COCOLIS_PASSWORD'));
+        $lines = array();
+        foreach ($products as $product) {
+            $lines[] = (int) $product['id_product'] . '-'
+                . (isset($product['id_product_attribute']) ? (int) $product['id_product_attribute'] : 0) . '-'
+                . (int) $product['cart_quantity'];
+        }
+        sort($lines);
+
+        return hash('md5', implode('|', $lines));
+    }
+
+    /**
+     * Latest quotation stored for a cart hash, or null.
+     *
+     * @return array|null Row of the cocolis_cart table
+     */
+    protected function getStoredQuotation($cart_hash)
+    {
+        $sql = new DbQuery();
+        $sql->from('cocolis_cart');
+        $sql->select('*');
+        $sql->where('hash_cart = \'' . pSQL($cart_hash) . '\'');
+        $sql->orderBy('id DESC');
+        $row = Db::getInstance()->getRow($sql, false);
+
+        return empty($row) ? null : $row;
+    }
+
+    /**
+     * A quotation is used as long as the cart content is the same. Carts Cocolis cannot
+     * deliver, and failed requests, are only remembered for a while.
+     */
+    protected function isQuotationUpToDate($quotation, $signature)
+    {
+        if (empty($quotation) || $quotation['products'] !== $signature) {
+            return false;
+        }
+
+        if ((float) $quotation['cost'] > 0) {
+            // Rows written before the API v2 have no quotation id to create the ride with
+            return (string) $quotation['can_match_id'] !== '';
+        }
+
+        $ttl = (string) $quotation['can_match_id'] !== '' ? self::NO_MATCH_TTL : self::QUOTATION_ERROR_TTL;
+        $updated_at = empty($quotation['date_upd']) ? 0 : (int) strtotime($quotation['date_upd']);
+
+        return $updated_at > time() - $ttl;
+    }
+
+    /**
+     * Ask Cocolis for a quotation (can_match) and store it: its id and its price are
+     * sent back unchanged when the ride is created.
+     *
+     * @return array Row of the cocolis_cart table
+     *
+     * @throws CocolisApiException
+     */
+    protected function requestQuotation($cart, $products, $cart_hash, $signature, $from_zip, $to_zip)
+    {
+        try {
+            $total = $cart->getOrderTotal(true, Cart::ONLY_PRODUCTS);
+
+            $match = $this->authenticatedClient()->canMatch(
+                $from_zip,
+                $to_zip,
+                $this->getQuotationVolume($products),
+                (int) round($total * 100)
+            );
+        } catch (\Throwable $e) {
+            $code = $e instanceof CocolisApiException ? $e->getApiCode() : '';
+            if ($code !== 'missing_api_key' && strpos($code, 'api_key_migration_') !== 0) {
+                // Remembered for a short while, so that an unavailable API is not called on every page.
+                // Not when the API key is still being created: it has its own back-off, and the
+                // carrier must be offered as soon as the key is there.
+                $this->storeQuotation($cart->id, $cart_hash, $signature, 0, null, null);
+            }
+            throw $e;
+        }
+
+        $price = $match->getResult() && $match->getEstimatedPrice() ? (int) $match->getEstimatedPrice()->getStandard() : 0;
+
+        return $this->storeQuotation($cart->id, $cart_hash, $signature, $price > 0 ? $price / 100 : 0, (string) $match->getId(), $price > 0 ? $price : null);
+    }
+
+    /**
+     * @return array Row of the cocolis_cart table
+     */
+    protected function storeQuotation($id_cart, $cart_hash, $signature, $cost, $can_match_id, $can_match_price)
+    {
+        $row = array(
+            'hash_cart' => pSQL($cart_hash),
+            'products' => pSQL($signature),
+            // Never formatted with the decimal separator of the locale
+            'cost' => number_format((float) $cost, 2, '.', ''),
+            'id_cart' => (int) $id_cart,
+            'can_match_id' => null === $can_match_id ? null : pSQL($can_match_id),
+            'can_match_price' => null === $can_match_price ? null : (int) $can_match_price,
+            'date_upd' => date('Y-m-d H:i:s'),
+        );
+
+        try {
+            $db = Db::getInstance();
+            $db->delete('cocolis_cart', 'hash_cart = \'' . pSQL($cart_hash) . '\'');
+            $db->insert('cocolis_cart', $row, true);
+        } catch (\Throwable $e) {
+            // The files may be newer than the database until the module upgrade has run from the
+            // back office: the quotation is still offered, and the ride gets a new can_match then.
+            $this->logError('Unable to store the Cocolis quotation (has the module upgrade run?)', $e, 2);
+        }
+
+        return $row;
+    }
+
+    /**
+     * Dimensions of a cart product in centimeters, as array(width, depth, height). The
+     * average dimensions of the configuration are used when the product has none.
+     *
+     * @return int[]
+     */
+    protected function getProductDimensions($product)
+    {
+        $width = (int) $product['width'];
+        $depth = (int) $product['depth'];
+        $height = (int) $product['height'];
+
+        if ($width == 0 || $depth == 0 || $height == 0) {
+            // Use the default value of volume for delivery fees
+            $width = (int) Configuration::get('COCOLIS_WIDTH');
+            $depth = (int) Configuration::get('COCOLIS_LENGTH');
+            $height = (int) Configuration::get('COCOLIS_HEIGHT');
+        }
+
+        return array($width, $depth, $height);
+    }
+
+    /**
+     * Volume of the cart products, in cubic meters.
+     *
+     * @return float
+     */
+    protected function getProductsVolume($products)
+    {
+        $volume = 0;
+        foreach ($products as $product) {
+            list($width, $depth, $height) = $this->getProductDimensions($product);
+            $volume += (($width * $depth * $height) / pow(10, 6)) * (int) $product['cart_quantity'];
+        }
+
+        return (float) $volume;
+    }
+
+    /**
+     * Volume sent with a quotation request: rounded, and never below 0.01 m3.
+     *
+     * @return float
+     */
+    protected function getQuotationVolume($products)
+    {
+        $volume = $this->getProductsVolume($products);
+        if ($volume < 0.01) {
+            $volume += 0.01;
+        }
+
+        return round($volume, 2);
     }
 
     public function getOrderShippingCostExternal($params)
@@ -887,21 +1370,90 @@ class Cocolis extends CarrierModule
     }
 
     /**
+     * Id of the Cocolis ride of an order, or null when none is known.
+     *
+     * Rides created before the API v2 were not recorded: their id is read from the
+     * webhooks received for the order.
+     *
+     * @return string|null
+     */
+    public function getOrderRideId($id_order)
+    {
+        $ride_id = Db::getInstance()->getValue(
+            'SELECT `id_ride` FROM `' . _DB_PREFIX_ . 'cocolis_order` WHERE `id_order` = ' . (int) $id_order,
+            false
+        );
+        if (!empty($ride_id)) {
+            return (string) $ride_id;
+        }
+
+        $sql = new DbQuery();
+        $sql->from('cocolis_order_history');
+        $sql->select('webhook_params');
+        $sql->where('order_id = ' . (int) $id_order);
+        $sql->orderBy('id DESC');
+        $rows = Db::getInstance()->executeS($sql, true, false);
+
+        foreach (is_array($rows) ? $rows : array() as $row) {
+            $ride_id = $this->getRideIdFromWebhookParams($row['webhook_params']);
+            if ($ride_id) {
+                return $ride_id;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Id of the ride a webhook was sent for, or null.
+     *
+     * @return string|null
+     */
+    protected function getRideIdFromWebhookParams($webhook_params)
+    {
+        $params = json_decode((string) $webhook_params, true);
+        // For offer events, resource_id is the offer ID: ride_id is always the ride
+        if (!empty($params['ride_id']) && is_scalar($params['ride_id'])) {
+            return (string) $params['ride_id'];
+        }
+        if (!empty($params['resource_id']) && is_scalar($params['resource_id'])
+            && isset($params['resource_type']) && $params['resource_type'] === 'ride') {
+            return (string) $params['resource_id'];
+        }
+
+        return null;
+    }
+
+    /**
      * Template variables of the tracking block, for the seller (back office) or the buyer (front office).
      */
     protected function getTrackingVars($order, $audience)
     {
-        $sql = new DbQuery();
-        $sql->from("cocolis_order_history");
-        $sql->select('*');
-        $sql->orderby('id');
-        $sql->where('order_id = ' . (int) $order->id);
-        $results = Db::getInstance()->executeS($sql);
+        $results = array();
+        $state = false;
+        $ride = null;
 
-        $last = empty($results) ? null : end($results);
-        $state = $last ? $last['comment'] : false;
+        try {
+            $sql = new DbQuery();
+            $sql->from("cocolis_order_history");
+            $sql->select('*');
+            $sql->orderby('id');
+            $sql->where('order_id = ' . (int) $order->id);
+            $results = Db::getInstance()->executeS($sql);
+            if (!is_array($results)) {
+                $results = array();
+            }
 
-        $ride = $last ? $this->fetchRideFromWebhookParams($last['webhook_params']) : null;
+            $last = empty($results) ? null : end($results);
+            $state = $last ? $last['comment'] : false;
+
+            $ride_id = $this->getOrderRideId($order->id);
+            $ride = $ride_id ? $this->fetchRide($ride_id) : null;
+        } catch (\Throwable $e) {
+            // Never break the order page
+            $this->logError('Unable to load the tracking of order ' . (int) $order->id, $e, 2);
+        }
+
         if (!$ride) {
             return array(
                 'ridelink' => '#', 'order_cocolis' => $results, 'actual_state' => $state,
@@ -909,38 +1461,69 @@ class Cocolis extends CarrierModule
             );
         }
 
-        $base_url = Configuration::get('COCOLIS_LIVE_MODE') ? 'https://cocolis.fr' : 'https://sandbox.cocolis.fr';
+        $live = (bool) Configuration::get('COCOLIS_LIVE_MODE');
+        $urls = $this->getTrackingUrls($ride, $live);
+        $role = $audience === 'seller' ? 'sender' : 'recipient';
 
         return array(
-            'ridelink' => $base_url . '/ride-public/' . $ride->slug . '-' . $ride->id,
+            // Public page of the ride, as linked by the Cocolis WooCommerce plugin.
+            'ridelink' => CocolisApiClient::getFrontendUrl($live) . '/ride/public/' . (int) $ride->getId(),
             'order_cocolis' => $results,
             'actual_state' => $state,
-            'tracking' => $audience === 'seller' ? $ride->seller_tracking : $ride->buyer_tracking,
-            'buyerURL' => $ride->getBuyerURL(),
-            'sellerURL' => $ride->getSellerURL()
+            'tracking' => $urls[$role . '_code'] !== '' ? $urls[$role . '_code'] : '#',
+            'buyerURL' => $urls['recipient'] !== '' ? $urls['recipient'] : '#',
+            'sellerURL' => $urls['sender'] !== '' ? $urls['sender'] : '#'
         );
     }
 
     /**
-     * Load the Cocolis ride referenced by the last webhook of an order, or null when unavailable.
+     * Tracking pages and tracking codes of a ride, as
+     * array('sender' => url, 'recipient' => url, 'sender_code' => code, 'recipient_code' => code).
+     *
+     * The API returns the URLs themselves where sender_tracking_url and
+     * recipient_tracking_url are deployed; elsewhere they are built from the
+     * tracking codes. An entry is empty when neither is available.
+     *
+     * @param \Cocolis\ApiV2\Model\RidePublicV2OwnedDetailed $ride
+     * @param bool $live
+     *
+     * @return string[]
      */
-    protected function fetchRideFromWebhookParams($webhook_params)
+    public function getTrackingUrls($ride, $live)
     {
-        $params = json_decode((string) $webhook_params, true);
-        // For offer events, resource_id is the offer ID: ride_id is always the ride
-        if (!empty($params['ride_id'])) {
-            $ride_id = $params['ride_id'];
-        } elseif (!empty($params['resource_id']) && isset($params['resource_type']) && $params['resource_type'] === 'ride') {
-            $ride_id = $params['resource_id'];
-        } else {
-            return null;
+        $base_url = CocolisApiClient::getFrontendUrl($live) . '/tracking/';
+        $urls = array();
+
+        foreach (array('sender' => array($ride->getSenderTrackingUrl(), $ride->getSenderTracking()),
+            'recipient' => array($ride->getRecipientTrackingUrl(), $ride->getRecipientTracking())) as $role => $values) {
+            $url = (string) $values[0];
+            $code = (string) $values[1];
+
+            if ($url === '' && $code !== '') {
+                $url = $base_url . $role . '/' . rawurlencode($code);
+            } elseif ($code === '' && $url !== '') {
+                $code = rawurldecode(basename((string) parse_url($url, PHP_URL_PATH)));
+            }
+
+            $urls[$role] = $url;
+            $urls[$role . '_code'] = $code;
         }
 
+        return $urls;
+    }
+
+    /**
+     * Load a Cocolis ride, or null when unavailable.
+     *
+     * @return \Cocolis\ApiV2\Model\RidePublicV2OwnedDetailed|null
+     */
+    protected function fetchRide($ride_id)
+    {
         try {
-            return $this->authenticatedClient()->getRideClient()->get((string) $ride_id);
-        } catch (Exception $e) {
+            return $this->authenticatedClient()->getRide((string) $ride_id);
+        } catch (\Throwable $e) {
             // Never break the order page because the Cocolis API is unavailable
-            PrestaShopLogger::addLog('[Module Cocolis] Unable to load ride ' . (int) $ride_id . ': ' . $e->getMessage(), 2);
+            $this->logError('Unable to load ride ' . (int) $ride_id, $e, 2);
 
             return null;
         }
@@ -948,15 +1531,47 @@ class Cocolis extends CarrierModule
 
     public function hookActionPaymentConfirmation($params)
     {
-        // Exceptions thrown in hooks are hidden outside debug mode: log them so that a missing ride is visible
+        // Never break the payment: exceptions thrown in hooks are also hidden outside debug mode,
+        // log them so that a missing ride is visible
         try {
+            $this->ensureSchema();
             $this->createRide((int) $params['id_order']);
-        } catch (Exception $e) {
-            PrestaShopLogger::addLog(
-                '[Module Cocolis] Unable to create the ride of order ' . (int) $params['id_order'] . ': ' . $e->getMessage(),
-                3
-            );
+        } catch (\Throwable $e) {
+            $this->logError('Unable to create the ride of order ' . (int) $params['id_order'], $e);
         }
+    }
+
+    /**
+     * Quotation the customer was shown for the cart of an order:
+     * array('id' => string, 'price' => int), the price in cents. Null when none is
+     * stored (order placed before the API v2, or created in the back office).
+     *
+     * @return array|null
+     */
+    protected function getOrderQuotation($order, $address, $products)
+    {
+        $quotation = $this->getStoredQuotation(
+            $this->getCartHash($order->id_cart, $order->id_address_delivery, (string) $this->getZip(), (string) $address->postcode)
+        );
+
+        if (empty($quotation) || (string) $quotation['can_match_id'] === '' || (int) $quotation['can_match_price'] <= 0
+            || $quotation['products'] !== $this->getProductsSignature($products)) {
+            return null;
+        }
+
+        return array('id' => (string) $quotation['can_match_id'], 'price' => (int) $quotation['can_match_price']);
+    }
+
+    /**
+     * The API v2 needs a quotation id to create a ride: ask for a new quotation when the
+     * order has none, or when Cocolis refuses the stored one. Only its id is used: the
+     * ride keeps the price the customer was shown, which the new quotation may not match.
+     *
+     * @return string
+     */
+    protected function requestCanMatchId($client, $from_zip, $to_zip, $products, $external_price)
+    {
+        return (string) $client->canMatch($from_zip, $to_zip, $this->getQuotationVolume($products), $external_price)->getId();
     }
 
     protected function createRide($id_order)
@@ -966,34 +1581,10 @@ class Cocolis extends CarrierModule
         $carrier = new Carrier($orderCarrier->id_carrier);
 
         if ($carrier->external_module_name == "cocolis") {
-            $client = $this->authenticatedClient();
-
-            $address = new Address($order->id_address_delivery);
-
-            $from_composed_address = $this->getAddress() . ', '
-                . $this->getZip() . ' ' . $this->getCity();
-
-            $composed_address = $address->address1 . ', ' . $address->postcode . ' ' . $address->city;
-
-            $from_date = new DateTime('NOW');
-            $from_date->setTimeZone(new DateTimeZone("Europe/Paris"));
-
-            $to_date = new DateTime('NOW');
-            $to_date  = $to_date->add(new DateInterval('P21D'));
-            $to_date->setTimeZone(new DateTimeZone("Europe/Paris"));
-
-            $from_date = $from_date->format('c');
-            $to_date = $to_date->format('c');
-
-            $cart = new Cart($order->id_cart);
-            $products = $cart->getProducts();
-            $dimensions = 0;
-
-            $customer = new Customer($cart->id_customer);
-
-            $arrayproducts = [];
-
-            $arrayname = [];
+            // The payment may be confirmed several times: never create a second ride for the same order
+            if ($this->getOrderRideId($id_order)) {
+                return;
+            }
 
             $phone = $this->getPhone();
             if ($phone == null) {
@@ -1003,24 +1594,32 @@ class Cocolis extends CarrierModule
                 return;
             }
 
-            foreach ($products as $product) {
-                $width = (int) $product['width'];
-                $depth = (int) $product['depth'];
-                $height = (int) $product['height'];
+            $client = $this->authenticatedClient();
 
-                if ($width == 0 || $depth == 0 || $height == 0) {
-                    $width = Configuration::get('COCOLIS_WIDTH');
-                    $depth = Configuration::get('COCOLIS_LENGTH');
-                    $height = Configuration::get('COCOLIS_HEIGHT');
-                    $dimensions += (($width * $depth * $height) / pow(10, 6)) * (int) $product['cart_quantity'];
-                } else { // Use the default value of volume for delivery fees
-                    $dimensions += (($width * $depth * $height) / pow(10, 6)) * (int) $product['cart_quantity'];
-                }
+            $address = new Address($order->id_address_delivery);
+
+            $from_date = new DateTime('NOW');
+            $from_date->setTimeZone(new DateTimeZone("Europe/Paris"));
+
+            $cart = new Cart($order->id_cart);
+            $products = $cart->getProducts();
+
+            $customer = new Customer($cart->id_customer);
+
+            $arrayproducts = [];
+
+            $arrayname = [];
+
+            // Cocolis keeps at most 5 photos per ride
+            $photos_left = 5;
+
+            foreach ($products as $product) {
+                list($width, $depth, $height) = $this->getProductDimensions($product);
 
                 array_push($arrayname, $product['name']);
                 $ride_object = [
-                    "title" => $product['name'],
-                    "qty" => $product['cart_quantity'],
+                    "title" => (string) $product['name'],
+                    "qty" => (int) $product['cart_quantity'],
                     "height" => (int) $height,
                     "width" => (int) $width,
                     "length" => (int) $depth,
@@ -1031,75 +1630,113 @@ class Cocolis extends CarrierModule
                     $ride_object["weight"] = $weight_class;
                 }
 
-                $image_url = $this->getProductImageUrl((int) $product['id_product']);
+                $image_url = $photos_left > 0 ? $this->getProductImageUrl((int) $product['id_product']) : null;
                 if ($image_url) {
                     $ride_object["photo_urls"] = [$image_url];
+                    $photos_left--;
                 }
 
-                array_push($arrayproducts, $ride_object);
+                array_push($arrayproducts, new \Cocolis\ApiV2\Model\RideObjectPublicV2Create($ride_object));
             }
 
-            $images = [];
-            foreach ($order->getProducts() as $product) {
-                $image_url = $this->getProductImageUrl((int) $product['product_id']);
-                if ($image_url) {
-                    array_push($images, $image_url);
-                }
-            }
-            // Cocolis keeps at most 5 photos per ride
-            $images = array_slice($images, 0, 5);
+            // Value of the goods, in cents
+            $content_value = (int) round(($order->total_paid - $order->total_shipping_tax_incl) * 100);
+
+            // The price of the quotation the customer was shown, unchanged. Without one, the
+            // shipping amount of the order, tax excluded as the quotations are (in cents).
+            $quotation = $this->getOrderQuotation($order, $address, $products);
+            $has_stored_quotation = null !== $quotation;
+            $price = $has_stored_quotation ? $quotation['price'] : (int) round($order->total_shipping_tax_excl * 100);
+            $can_match_id = $has_stored_quotation
+                ? $quotation['id']
+                : $this->requestCanMatchId($client, $this->getZip(), $address->postcode, $products, $content_value);
 
             // Many shops only ask for the mobile phone
             $to_phone = !empty($address->phone) ? $address->phone : $address->phone_mobile;
 
-            $params = [
-                "description" => "Livraison de la commande : " . implode(", ", $arrayname) . "",
-                "external_id" => $id_order,
-                "from_address" => $from_composed_address,
-                "from_postal_code" => $this->getZip(),
-                "to_address" => $composed_address,
-                "to_postal_code" => $address->postcode,
-                "from_is_flexible" => false,
-                "from_pickup_date" => $from_date,
-                "from_need_help" => true,
-                "to_is_flexible" => false,
-                "to_need_help" => true,
-                "to_pickup_date" => $to_date,
-                "is_passenger" => false,
-                "is_packaged" => true,
-                "price" => (int) round($order->total_shipping_tax_incl * 100),
-                "volume" => $dimensions,
-                "environment" => "objects",
-                "photo_urls" => $images,
-                "rider_extra_information" => "Livraison de la commande :  "
-                    . implode(", ", $arrayname),
-                "ride_objects_attributes" => $arrayproducts,
-                "ride_delivery_information_attributes" => [
-                    "from_address" => $this->getAddress(),
-                    "from_postal_code" => $this->getZip(),
-                    "from_city" => $this->getCity(),
-                    "from_country" => 'FR',
-                    "from_contact_email" => Configuration::get('PS_SHOP_EMAIL'),
-                    "from_contact_phone" => $phone,
-                    "from_contact_name" => $this->getName(),
-                    "from_extra_information" => 'Vendeur MarketPlace',
-                    "to_address" => $address->address1,
-                    "to_postal_code" => $address->postcode,
-                    "to_city" => $address->city,
-                    "to_country" => 'FR',
-                    "to_contact_name" => $customer->firstname . ' ' . $customer->lastname,
-                    "to_contact_email" => $customer->email,
-                    "to_contact_phone" => $to_phone
-                ],
+            $from = [
+                "address" => $this->getAddress(),
+                "postal_code" => $this->getZip(),
+                "city" => $this->getCity(),
+                "contact_email" => Configuration::get('PS_SHOP_EMAIL'),
+                "contact_phone" => $phone,
+                "contact_name" => $this->getName(),
+                "extra_information" => 'Vendeur MarketPlace',
             ];
+            $to = [
+                "address" => $address->address1,
+                "postal_code" => $address->postcode,
+                "city" => $address->city,
+                "contact_name" => trim($customer->firstname . ' ' . $customer->lastname),
+                "contact_email" => $customer->email,
+                "contact_phone" => $to_phone,
+            ];
+            // Missing pieces are left out rather than sent empty
+            $from = array_filter(array_map('strval', $from), 'strlen');
+            $to = array_filter(array_map('strval', $to), 'strlen');
+            $from["pickup_date"] = $from_date;
+            // The API only accepts ISO 3166-1 alpha-2 country codes
+            $from_country = strtoupper((string) $this->getCountry());
+            if (preg_match('/^[A-Z]{2}$/', $from_country)) {
+                $from["country"] = $from_country;
+            }
+            $to_country = strtoupper((string) Country::getIsoById((int) $address->id_country));
+            if (preg_match('/^[A-Z]{2}$/', $to_country)) {
+                $to["country"] = $to_country;
+            }
 
-            $params['content_value'] = (int) round(($order->total_paid - $order->total_shipping_tax_incl) * 100);
+            // The API refuses more than 3000 characters
+            $rider_extra_information = "Livraison de la commande : " . implode(", ", $arrayname);
+            $rider_extra_information = function_exists('mb_substr')
+                ? mb_substr($rider_extra_information, 0, 3000, 'UTF-8')
+                : substr($rider_extra_information, 0, 3000);
 
-            $client = $client->getRideClient();
-            $client->create($params);
+            $params = [
+                "external_id" => (string) $id_order,
+                "idempotency_key" => 'cocolis_prestashop_' . (int) $id_order,
+                "can_match_id" => $can_match_id,
+                "is_packaged" => true,
+                "price" => $price,
+                "volume" => $this->getProductsVolume($products),
+                "environment" => "objects",
+                "rider_extra_information" => $rider_extra_information,
+                "from" => new \Cocolis\ApiV2\Model\RidePublicV2CreateFrom($from),
+                "to" => new \Cocolis\ApiV2\Model\RidePublicV2To($to),
+                "ride_objects" => $arrayproducts,
+            ];
+            if ($content_value > 0) {
+                $params["external_price"] = $content_value;
+            }
 
-            // Clear cache cart
-            Db::getInstance()->execute("TRUNCATE TABLE `" . _DB_PREFIX_ . "cocolis_cart`");
+            try {
+                $ride = $client->createRide(new \Cocolis\ApiV2\Model\RidePublicV2Create($params));
+            } catch (CocolisApiException $e) {
+                // Should Cocolis refuse the quotation id stored for the cart, retry once with a new one
+                if (!$has_stored_quotation || !$e->isUnprocessable() || false === stripos($e->getApiCode() . ' ' . $e->getMessage(), 'can_match')) {
+                    throw $e;
+                }
+                $params["can_match_id"] = $this->requestCanMatchId($client, $this->getZip(), $address->postcode, $products, $content_value);
+                $ride = $client->createRide(new \Cocolis\ApiV2\Model\RidePublicV2Create($params));
+            }
+
+            if (!$ride->getId()) {
+                throw new CocolisApiException('Unexpected response from the Cocolis API.', 200, 'unexpected_response');
+            }
+
+            $db = Db::getInstance();
+            $db->insert('cocolis_order', [
+                'id_order' => (int) $id_order,
+                'id_ride' => (int) $ride->getId(),
+                'can_match_id' => pSQL($params["can_match_id"]),
+                'price' => (int) $price,
+                'date_add' => date('Y-m-d H:i:s'),
+            ], false, true, Db::REPLACE);
+
+            // The quotations of this cart are no longer needed, nor are those of the carts abandoned long ago
+            $db->delete(
+                'cocolis_cart',
+                '`id_cart` = ' . (int) $order->id_cart . ' OR `date_upd` < \'' . pSQL(date('Y-m-d H:i:s', time() - self::QUOTATION_RETENTION)) . '\''
+            );
         }
     }
 

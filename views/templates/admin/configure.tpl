@@ -164,7 +164,7 @@ for (i = 0; i < close.length; i++) {
 		{if ($notifications == 'webhook_invalid_credentials')}
     <div class="alert-red">
 			<span class="closebtn" onclick="this.parentElement.style.display='none';">&times;</span>
-			<p>{l s='Cocolis rejected your API key (or your application ID and password). Check it, and check that it matches the selected mode (production or sandbox).' mod='cocolis'}</p>
+			<p>{l s='Cocolis rejected your API key. Check it, and check that it matches the selected mode (production or sandbox).' mod='cocolis'}</p>
 		</div>
 		{/if}
 		{if ($notifications == 'webhook_api_error')}
@@ -229,12 +229,20 @@ for (i = 0; i < close.length; i++) {
 		</div>
 	{/if}
 
-	{if $cocolis_uses_former_credentials}
-		<div class="alert-orange mt-15">
-			{l s='You are connected with the former application ID and password. Create an API key in your Cocolis account and save it in the API key field below.' mod='cocolis'}
-			<a href="{$cocolis_api_keys_url|escape:'html':'UTF-8'}" target="_blank" rel="noopener">{l s='Create an API key' mod='cocolis'}</a>
+	{if $cocolis_api_key_created}
+		<div class="alert mt-15">
+			{$cocolis_api_key_created|escape:'html':'UTF-8'}
 		</div>
 	{/if}
+
+	{foreach from=$cocolis_warnings item=cocolis_warning}
+		<div class="alert-red mt-15">
+			{$cocolis_warning.message|escape:'html':'UTF-8'}
+			{if $cocolis_warning.link_url}
+				<a href="{$cocolis_warning.link_url|escape:'html':'UTF-8'}" target="_blank" rel="noopener" style="color: white; text-decoration: underline;">{$cocolis_warning.link_label|escape:'html':'UTF-8'}</a>
+			{/if}
+		</div>
+	{/foreach}
 
 	{if $cocolis_debug_mode}
     <div class="alert-gray mt-15">
